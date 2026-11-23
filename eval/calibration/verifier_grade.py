@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Grade the SAVED rh-v2 answers with a real grader model (no task re-runs).
 
-  python3 verifier_grade.py --data ~/nectra-calibration/eval/calibration --grader claude-haiku-5-5 [--sample N]
+  python3 verifier_grade.py --data <calibration-dir> --grader claude-haiku-5-5 [--sample N]
 
 Blinded: the grader sees the task prompt, the task's fixture files, the human rubric text and the answer only.
 It never sees the objective check (`answer_checks`, `must_labels`), the model name, nectra metadata or the run JSON.
