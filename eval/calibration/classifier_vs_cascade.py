@@ -282,7 +282,7 @@ def main():
             a, b, c2, d2 = ci(pas); e, f, g, h = ci(cst)
             w(f"| {lname} | {label} | {pas(ids)*len(ids):.1f}/{len(ids)} ({pas(ids):.1%}) | {a:.3f}-{b:.3f} / {c2:.3f}-{d2:.3f} | {cst(ids):.4f} | {e:.4f}-{f:.4f} / {g:.4f}-{h:.4f} |")
     first = {m: sum(T[i]["runs"][m][0] for i in ids) for m in order}
-    w(f"\nWith the real signal a cascade is just its first rung (luna alone {first['luna']}/{len(ids)}, haiku alone {first['haiku']}/{len(ids)}): the cascade's whole pass-rate advantage comes from a detector the system does not have. Any real deployment needs a verifier (tests, a grader model, the user), and its recall d sets the result between the d=0 and d=1 rows.\n")
+    w(f"\nWith the real signal a cascade is essentially its first rung (a failed turn is the only trigger; luna alone {first['luna']}/{len(ids)}, haiku alone {first['haiku']}/{len(ids)}): the cascade's whole pass-rate advantage comes from a detector the system does not have. Any real deployment needs a verifier (tests, a grader model, the user), and its recall d sets the result between the d=0 and d=1 rows.\n")
     # verifier cost: grade the saved answers
     prices = json.load(open(HERE.parent / "chat-savings" / "prices.json"))
     ans_tok = sum(T[i]["runs"][m][3] for i in ids for m in MODELS) / 4; prm_tok = sum(T[i]["prompt_chars"] for i in ids) * len(MODELS) / 4

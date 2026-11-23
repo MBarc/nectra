@@ -106,7 +106,7 @@ So on these runs the real signal fires on a handful of deadline failures and mis
 | haiku-first | d=0.25 | 154.8/194 (79.8%) | 0.742-0.851 / 0.694-0.891 | 0.0177 | 0.0134-0.0232 / 0.0108-0.0254 |
 | haiku-first | **real: failed turns only** | 151.0/194 (77.8%) | 0.716-0.835 / 0.670-0.878 | 0.0105 | 0.0072-0.0155 / 0.0062-0.0158 |
 
-With the real signal a cascade is just its first rung (luna alone 96/194, haiku alone 150/194): the cascade's whole pass-rate advantage comes from a detector the system does not have. Any real deployment needs a verifier (tests, a grader model, the user), and its recall d sets the result between the d=0 and d=1 rows.
+With the real signal a cascade is essentially its first rung (a failed turn is the only trigger; luna alone 96/194, haiku alone 150/194): the cascade's whole pass-rate advantage comes from a detector the system does not have. Any real deployment needs a verifier (tests, a grader model, the user), and its recall d sets the result between the d=0 and d=1 rows.
 
 **What is missing, and the minimal re-run.** Not recorded: any automated verdict on a completed answer (a verifier result, a test run by nectra, a user reaction). Recorded and usable: `status`, `error_class`, `answer_chars`, the answer text (`*.answer.md`) and the objective check. To measure a real verifier's recall d and false-alarm rate, no task or model needs re-running: grade the saved answers. 776 answers, about 0.84M input and 0.12M output tokens (chars/4, 400 tokens of rubric and 150 of verdict per answer). At the registry's list prices the whole set costs, by grader: haiku $0.14; sonnet $2.84; opus $5.69. Comparing each verdict with the objective check gives d and the false-alarm rate to plug into the table above.
 
