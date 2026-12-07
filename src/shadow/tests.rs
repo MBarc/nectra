@@ -338,7 +338,9 @@ fn replay_reads_the_result_event() {
     assert_eq!(r.outcome.as_deref(), Some("limit"));
     let none = replay_record(&p, "", None, Duration::from_millis(7));
     assert_eq!(none.outcome, None);
-    assert_eq!(none.latency_ms, Some(7));
+    assert_eq!(none.latency_ms, None);
+    assert_eq!(none.error_class.as_deref(), Some("no_result"));
+    assert!(inconclusive(none.error_class.as_deref()));
 }
 
 #[test]

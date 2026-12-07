@@ -138,7 +138,8 @@ pub struct Request {
     pub outcome: Option<String>,
     /// The model that gave the last outcome (differs from the start after a fallback).
     pub final_model: Option<String>,
-    /// From the first route to the last outcome.
+    /// `run`: the whole task (`duration_ms`); chat: from the first route to
+    /// the last outcome.
     pub latency_ms: Option<u64>,
     pub attempts: u32,
     /// `attempts - 1` when it ran at all.
@@ -611,6 +612,7 @@ pub fn inconclusive(error_class: Option<&str>) -> bool {
                 | "model_unavailable"
                 | "no_model"
                 | "ladder_limit"
+                | "no_result"
         )
     )
 }
@@ -652,6 +654,10 @@ pub fn replay_record(
         r.latency_ms = v["duration_ms"].as_u64().or(r.latency_ms);
         r.cost_usd = v["cost_usd"].as_f64();
         r.usage = tokens(&v["usage"]);
+    } else {
+        // The run ended without a result (it crashed): not an outcome, planned again.
+        r.error_class = Some("no_result".into());
+        r.latency_ms = None;
     }
     r
 }

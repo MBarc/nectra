@@ -240,7 +240,7 @@ outside the documented set appears. `schema_version` 1:
 | `agree` | Laya's start model is the served one; null without a Laya model |
 | `signals` | The deployed escalation signals during the request: `failed_turns` (attempts that ended in a tool error), `escalate_from` and `prior_outcome` (`nectra run --escalate-from`) |
 | `outcome`, `final_model` | The last attempt's outcome (`completed`, `tool_error`, `limit`, `deadline`) and model; null if it never ran |
-| `latency_ms` | From the first route to the last outcome, end to end |
+| `latency_ms` | `run`: the whole task, as the `result` event's `duration_ms`. Chat: from the first route to the last outcome |
 | `attempts`, `retries` | Attempts made, and attempts after the first |
 | `usage`, `usage_complete`, `cost_usd`, `provider_cost_usd` | Tokens `{input, cache_read, cache_write, output}`, API-equivalent USD and the provider's own figure, as `run`'s `result` event has them. Null in chat, where Nectra does not see usage per turn |
 
@@ -269,8 +269,10 @@ Replay every disagreement, or a random subset: the report lets the replayed ones
 pairs the two arms per request. Each `--log` is one user's shadow directory, which is one cluster for the per-user
 interval. On an agreement the Laya arm is the served request itself, with one outcome for both arms. On a
 disagreement it is the replay. The difference in pass rate is (share of disagreements) x (mean paired difference on
-the checked, replayed disagreements). Mean $/task and p50 latency are computed the same way, with each replayed
-disagreement weighted by disagreements / replayed. Latency is the whole task in both arms (`duration_ms`). Pass
+the checked, replayed disagreements). Mean $/task and p50 latency are computed the same way over the requests that
+have the served figure, with each replayed disagreement weighted by disagreements / replayed. Cost leaves out chat,
+which has no cost. Latency counts only `run` requests, where both arms are a whole one-shot task (`duration_ms`).
+A replay that ended with no `result` event is not an outcome. Pass
 counts only from independent outcome checks that neither arm's escalation signal sees: `--verdicts`
 (`{"request", "arm": "haiku"|"laya", "pass"}` per line). Logged `verified` signals are counted but not used,
 because `--prior-verified` exists only for attempts that were escalated after a failure. The report gives the agreement rate (Wilson interval), the paired pass difference with task and per-user
@@ -284,10 +286,11 @@ the numbers. Laya is **promoted** (behind a per-user flag) only if both hold:
 1. **Non-inferior on outcome-checked pass:** the lower bound of the 95% paired task-level bootstrap interval for
    (Laya arm pass rate - haiku arm pass rate), weighted as above, is at least -2 percentage points, and
 2. **A real benefit:** the Laya arm's mean $/task is at least 25% lower than haiku's, or its p50 end-to-end
-   latency is at least 25% lower (point estimates over the paired requests).
+   latency is at least 25% lower (point estimates, weighted as above).
 
 The verdict is only computed with at least 100 requests that have a verdict on both arms (an agreement needs
-one), at least 20 of them replayed disagreements. Below that it is INSUFFICIENT. Otherwise Laya stays **parked**. The per-user interval is
+one), at least 20 of them replayed disagreements. Agreements only fill the first count: they add nothing to the
+difference, and only the replayed disagreements and the interval limit it. Below that it is INSUFFICIENT. Otherwise Laya stays **parked**. The per-user interval is
 reported beside the task interval, but the rule uses the task interval.
 
 Limits of this design, stated before the data: an agreement counts as one shared outcome, with no second run, so

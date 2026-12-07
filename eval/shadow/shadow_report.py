@@ -59,7 +59,8 @@ def log_files(src):
 
 
 # A replay that ended this way says nothing about the model (src/shadow.rs `inconclusive`): not an outcome.
-INCONCLUSIVE = {"rate_limited", "harness_error", "cancelled", "auth", "model_unavailable", "no_model", "ladder_limit"}
+INCONCLUSIVE = {"rate_limited", "harness_error", "cancelled", "auth", "model_unavailable", "no_model", "ladder_limit",
+                "no_result"}
 
 
 def load(sources, verdict_rows=(), all_routes=False):
@@ -99,7 +100,7 @@ def load(sources, verdict_rows=(), all_routes=False):
             laya = dict(cost=rp.get("cost_usd"), latency=rp.get("latency_ms"), pass_=given[i].get("laya"))
         else:
             laya = None
-        rows[i] = dict(cluster=r["cluster"], agree=r["agree"],
+        rows[i] = dict(cluster=r["cluster"], agree=r["agree"], source=r.get("source"),
                        failed_turns=(r.get("signals") or {}).get("failed_turns", 0),
                        haiku=haiku, laya=laya, replayed=laya is not None and not r["agree"])
     return rows, stats
@@ -175,11 +176,13 @@ def summarize(rows, stats=None):
             return None if d else 0.0
         return len(d) / len(s) * sum(rows[i]["laya"]["pass_"] - rows[i]["haiku"]["pass_"] for i in checked) / len(checked)
 
+    # Cost and latency compare the requests that have the served figure (chat has no cost), and latency only
+    # `run` requests: there both arms are a whole one-shot task.
     def arm_cost(s):
-        a = [i for i in s if rows[i]["agree"] and has(i, "haiku", "cost")]
-        d = [i for i in s if not rows[i]["agree"]]
-        dr = [i for i in d if both(i, "cost")]
         h = [i for i in s if has(i, "haiku", "cost")]
+        a = [i for i in h if rows[i]["agree"]]
+        d = [i for i in h if not rows[i]["agree"]]
+        dr = [i for i in d if both(i, "cost")]
         if not h or (d and not dr) or not (a or dr):
             return None
         n = len(a) + len(d)
@@ -188,10 +191,11 @@ def summarize(rows, stats=None):
         return sum(rows[i]["haiku"]["cost"] for i in h) / len(h), laya
 
     def arm_p50(s):
-        a = [i for i in s if rows[i]["agree"] and has(i, "haiku", "latency")]
-        d = [i for i in s if not rows[i]["agree"]]
+        hs = [i for i in s if rows[i]["source"] == "run" and has(i, "haiku", "latency")]
+        a = [i for i in hs if rows[i]["agree"]]
+        d = [i for i in hs if not rows[i]["agree"]]
         dr = [i for i in d if both(i, "latency")]
-        h = [rows[i]["haiku"]["latency"] for i in s if has(i, "haiku", "latency")]
+        h = [rows[i]["haiku"]["latency"] for i in hs]
         if not h or (d and not dr) or not (a or dr):
             return None
         w = len(d) / len(dr) if dr else 0
@@ -217,8 +221,8 @@ def summarize(rows, stats=None):
     for name, arms, keys in (("cost", arm_cost, ("haiku", "laya")), ("latency", arm_p50, ("haiku_p50", "laya_p50"))):
         v = arms(ids)
         field = "cost" if name == "cost" else "latency"
-        out[name] = dict(n=sum(has(i, "haiku", field) for i in ids),
-                         replayed=sum(both(i, field) for i in dis))
+        counted = [i for i in ids if has(i, "haiku", field) and (name == "cost" or rows[i]["source"] == "run")]
+        out[name] = dict(n=len(counted), replayed=sum(both(i, field) for i in counted if not rows[i]["agree"]))
         if v is not None:
             out[name].update({keys[0]: v[0], keys[1]: v[1]}, reduction=reduction(arms)(ids),
                              ci_task=bootstrap(reduction(arms), ids, cluster_of, False))
@@ -233,7 +237,9 @@ def decide(s):
         return "INSUFFICIENT", (f"{p['n']} requests with verdicts on both arms ({p['disagreements']} replayed "
                                 f"disagreements); the rule needs {MIN_PAIRED} and {MIN_DISAGREE}")
     low = p["ci_task"][0]
-    if low is None or low < -NONINFERIORITY_PP:
+    if low is None:
+        return "PARK", "no interval for the pass difference"
+    if low < -NONINFERIORITY_PP:
         return "PARK", f"pass difference CI lower bound {low:+.3f} is below -{NONINFERIORITY_PP:.2f}"
     benefits = [(n, s[n].get("reduction")) for n in ("cost", "latency")]
     met = [n for n, r in benefits if r is not None and r >= MIN_BENEFIT]

@@ -91,12 +91,31 @@ def test_unreplayed_disagreements_do_not_dilute():
         assert abs(s["cost"]["laya"] - (600 * 0.01 + 300 * 0.001) / 900) < 1e-12
 
 
+def test_requests_without_a_figure_do_not_skew_cost_or_latency():
+    with tempfile.TemporaryDirectory() as d:
+        logs = [req(f"r{k}", "haiku", "haiku") for k in range(100)]
+        logs += [req(f"q{k}", "haiku", "sonnet") for k in range(20)]
+        reps = [replay(f"q{k}", "sonnet", 0.005, 500) for k in range(20)]
+        write(d, R.LOG, logs)
+        write(d, R.REPLAY, reps)
+        alone = R.summarize(*R.load([d]))
+        chat = [dict(req(f"c{k}", "haiku", "haiku" if k < 100 else "sonnet"), source="chat", cost_usd=None)
+                for k in range(200)]
+        write(d, R.LOG, logs + chat)
+        mixed = R.summarize(*R.load([d]))
+        assert abs(alone["cost"]["reduction"] - (1 - (100 * .01 + 20 * .005) / 120 / .01)) < 1e-12
+        assert mixed["cost"]["reduction"] == alone["cost"]["reduction"]
+        # Chat latency is not a whole task: run requests only.
+        assert mixed["latency"]["n"] == 120 and mixed["latency"]["reduction"] == alone["latency"]["reduction"]
+
+
 def test_inconclusive_replays_are_not_outcomes():
     with tempfile.TemporaryDirectory() as d:
         write(d, R.LOG, [req("a", "haiku", "sonnet")])
-        write(d, R.REPLAY, [dict(replay("a", "sonnet", 0.0, 50), error_class="rate_limited", outcome="limit")])
+        write(d, R.REPLAY, [dict(replay("a", "sonnet", 0.0, 50), error_class="rate_limited", outcome="limit"),
+                            dict(replay("a", "sonnet", 0.0, 50), error_class="no_result", outcome=None)])
         rows, stats = R.load([d])
-        assert rows["a"]["laya"] is None and stats["replay_inconclusive"] == 1
+        assert rows["a"]["laya"] is None and stats["replay_inconclusive"] == 2
         s = R.summarize(rows, stats)
         assert "reduction" not in s["cost"] and "reduction" not in s["latency"]
 
