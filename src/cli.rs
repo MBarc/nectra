@@ -212,6 +212,11 @@ pub enum Commands {
         #[arg(long, default_value = crate::usage::BASELINE)]
         baseline: String,
     },
+    /// The Laya shadow evaluation (`[routing] laya_shadow`, docs/routing.md).
+    Shadow {
+        #[command(subcommand)]
+        command: ShadowCommands,
+    },
     /// Read Nectra's own logs.
     Log {
         #[command(subcommand)]
@@ -276,6 +281,33 @@ pub enum LayaCommands {
     Status,
     /// Ask the running server to exit, freeing its memory.
     Stop,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ShadowCommands {
+    /// Re-run logged disagreements on Laya's start model, so both routes have an
+    /// outcome on the same task. Lists the plan and runs nothing unless
+    /// --execute is given; never runs on its own.
+    Replay {
+        /// Run the plan: one `nectra run --events jsonl --no-session --model
+        /// <Laya's model>` per disagreement, in this directory, recorded in
+        /// the replay log. This calls real providers and costs money.
+        #[arg(long)]
+        execute: bool,
+        /// Your own copy of the prompts (the log holds only their hashes): one
+        /// per line, a JSON string or {"prompt": "..."}. Required by --execute.
+        #[arg(long, value_name = "FILE")]
+        prompts: Option<PathBuf>,
+        /// Read and write the shadow logs here instead of the data directory.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Include requests the default route did not choose.
+        #[arg(long)]
+        all: bool,
+        /// Replay at most this many.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]

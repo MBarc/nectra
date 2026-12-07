@@ -632,6 +632,94 @@ pub fn replay_record(
     r
 }
 
+/// `nectra shadow replay`.
+#[derive(Debug, Clone, Default)]
+pub struct ReplayOptions {
+    pub execute: bool,
+    pub prompts: Option<PathBuf>,
+    pub dir: Option<PathBuf>,
+    pub all: bool,
+    pub limit: Option<usize>,
+    /// `--config`, passed on to each `nectra run`.
+    pub config: Option<PathBuf>,
+}
+
+fn read_all(dir: &Path, name: &str) -> Result<String> {
+    let mut text = String::new();
+    for f in log_files(dir, name) {
+        text.push_str(&fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?);
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// Prints the replay plan as JSON lines (no prompt text), and with `execute`
+/// runs it, one `nectra run` per disagreement, appending each to the replay log.
+pub fn replay_command(o: &ReplayOptions) -> Result<i32> {
+    let dir = o
+        .dir
+        .clone()
+        .or_else(default_dir)
+        .context("no data directory for the shadow log")?;
+    let requests = requests(&read_all(&dir, LOG)?);
+    let done = replayed(&read_all(&dir, REPLAY_LOG)?);
+    let prompts = match &o.prompts {
+        Some(path) => read_prompts(
+            &fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
+        )?,
+        None if o.execute => {
+            anyhow::bail!("--execute needs --prompts FILE: the shadow log holds only prompt hashes")
+        }
+        None => HashMap::new(),
+    };
+    let mut planned = plan(&requests, &prompts, &done, o.all);
+    planned.truncate(o.limit.unwrap_or(usize::MAX));
+    let runnable = planned.iter().filter(|p| p.prompt_found).count();
+    eprintln!(
+        "{} requests logged, {} disagreements to replay ({} already replayed), {} with a prompt{}",
+        requests.len(),
+        planned.len(),
+        done.len(),
+        runnable,
+        if o.execute {
+            ""
+        } else {
+            "; dry run: nothing runs without --execute"
+        }
+    );
+    let exe = std::env::current_exe()?;
+    for p in &planned {
+        if !o.execute || !p.prompt_found {
+            println!("{}", serde_json::to_string(p)?);
+            continue;
+        }
+        let mut cmd = std::process::Command::new(&exe);
+        if let Some(config) = &o.config {
+            cmd.arg("--config").arg(config);
+        }
+        cmd.args(["run", "--events", "jsonl", "--no-session", "--stdin"])
+            .args(["--model", &p.laya_model, "--mode", &p.mode])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let t = Instant::now();
+        let mut child = cmd.spawn().context("starting nectra run")?;
+        let prompt = prompts[&p.prompt_hash].clone();
+        let mut stdin = child.stdin.take().context("no stdin")?;
+        let writer = std::thread::spawn(move || stdin.write_all(prompt.as_bytes()));
+        let out = child.wait_with_output()?;
+        let _ = writer.join();
+        let record = replay_record(
+            p,
+            &String::from_utf8_lossy(&out.stdout),
+            out.status.code(),
+            t.elapsed(),
+        );
+        append(&dir, REPLAY_LOG, &record)?;
+        println!("{}", serde_json::to_string(&record)?);
+    }
+    Ok(0)
+}
+
 /// Token counts from a `result` event's `usage`.
 pub fn tokens(usage: &serde_json::Value) -> Option<Tokens> {
     usage.is_object().then(|| Tokens {

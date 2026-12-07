@@ -134,6 +134,26 @@ fn app() -> Result<i32> {
         nectra::setup::manage(cli.config.as_deref(), command)?;
         return Ok(0);
     }
+    if let Some(Commands::Shadow {
+        command:
+            nectra::cli::ShadowCommands::Replay {
+                execute,
+                prompts,
+                dir,
+                all,
+                limit,
+            },
+    }) = &cli.command
+    {
+        return nectra::shadow::replay_command(&nectra::shadow::ReplayOptions {
+            execute: *execute && !cli.dry_run,
+            prompts: prompts.clone(),
+            dir: dir.clone(),
+            all: *all,
+            limit: *limit,
+            config: cli.config.clone(),
+        });
+    }
     if let Some(Commands::Log {
         command:
             nectra::cli::LogCommands::Decisions {

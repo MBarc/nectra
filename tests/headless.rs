@@ -14,12 +14,13 @@ fn main() {
         fake(Path::new(&log));
         return;
     }
-    let scenarios: [(&str, fn()); 27] = [
+    let scenarios: [(&str, fn()); 28] = [
         ("routed run, then --resume", run_then_resume),
         (
             "[routing] laya_shadow logs beside the served route",
             laya_shadow,
         ),
+        ("shadow replay: dry run, then --execute", shadow_replay),
         ("cost guard", cost_guard),
         ("deadline", deadline),
         ("deadline while stdin stays open", deadline_covers_stdin),
@@ -735,6 +736,98 @@ fn laya_shadow() {
         "{stderr}"
     );
     assert!(!log.exists());
+}
+
+/// `nectra shadow replay` on a synthetic log: the plan by default, a run of
+/// Laya's start model (a fake provider here) only with --execute.
+fn shadow_replay() {
+    let env = Env::new();
+    let root = env.dir.path();
+    let dir = root.join("shadow");
+    fs::create_dir(&dir).unwrap();
+    let hash = |t: &str| nectra::decisions::prompt_hash(t);
+    let record = |id: &str, prompt: &str, served: &str, laya: &str| {
+        json!({"schema_version":1,"type":"request","id":id,"ts":1,"source":"run",
+            "prompt_hash":hash(prompt),"mode":"balanced","decisions":["d-1"],
+            "served":{"model":served,"provider":"openai","default_route":true,
+                "classifier":"keywords","task_kind":"general","tier":null,"difficulty":null},
+            "laya":{"status":"ok","model":laya},"agree":served == laya,
+            "signals":{"failed_turns":0},"outcome":"completed","attempts":1,"retries":0})
+        .to_string()
+    };
+    fs::write(
+        dir.join("laya-shadow.jsonl"),
+        [
+            record("s-a", "fix the typo", "gpt-5.6-luna", "haiku"),
+            record("s-b", "fix the typo again", "haiku", "haiku"),
+            record("s-c", "a prompt nobody kept", "gpt-5.6-luna", "haiku"),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    fs::write(root.join("prompts.jsonl"), "\"fix the typo\"\n").unwrap();
+    let replay = |extra: &[&str]| {
+        env.command()
+            .args(["shadow", "replay", "--dir"])
+            .arg(&dir)
+            .arg("--prompts")
+            .arg(root.join("prompts.jsonl"))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let out = replay(&[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(plan.len(), 2, "{plan:?}");
+    assert_eq!(plan[0]["request"], "s-a");
+    assert_eq!(plan[0]["laya_model"], "haiku");
+    assert_eq!(plan[0]["prompt_found"], true);
+    assert_eq!(plan[1]["prompt_found"], false);
+    assert!(env.launches().is_empty(), "a dry run runs nothing");
+    assert!(!dir.join("laya-shadow-replay.jsonl").exists());
+
+    let out = replay(&["--execute"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let launches = env.launches();
+    assert_eq!(launches.len(), 1, "only the request with a prompt runs");
+    assert!(launches[0]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("fix the typo"));
+    let log = fs::read_to_string(dir.join("laya-shadow-replay.jsonl")).unwrap();
+    assert!(!log.contains("fix the typo"), "{log}");
+    let r: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(r["type"], "replay");
+    assert_eq!(r["request"], "s-a");
+    assert_eq!(r["model"], "haiku");
+    assert_eq!(r["outcome"], "completed", "{r}");
+    assert_eq!(r["exit_code"], 0);
+    // Replayed once: a second --execute has nothing left to run.
+    replay(&["--execute"]);
+    assert_eq!(env.launches().len(), 1);
+    // --execute without prompts is refused.
+    let out = env
+        .command()
+        .args(["shadow", "replay", "--execute", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
 }
 
 fn no_model() {
