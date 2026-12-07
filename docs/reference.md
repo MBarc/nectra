@@ -419,6 +419,8 @@ the embedded registry, even if an unrelated `models.toml` exists in the current 
 `routing.default_model` (default `haiku`) is where a plain request goes; `routing.use_table` (default false)
 turns on the measured table, and `classifier.backend = "laya"` or `default_model = ""` brings back the scoring
 heuristic. See [the default route](routing.md#the-default-route).
+`routing.laya_shadow` (default false) logs Laya's predicted route beside each routed request without
+changing it; `nectra shadow replay` replays logged disagreements. See [Laya shadow mode](routing.md#laya-shadow-mode).
 
 The CLI mode overrides `routing.default_mode`. Invalid modes, unknown fields,
 duplicate model IDs, unsupported provider/runtime pairs, nonfinite scores and

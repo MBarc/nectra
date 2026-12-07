@@ -4,6 +4,11 @@ Changes to the `nectra run` contract (flags, events, exit codes) are always list
 
 ## Unreleased
 
+- **Laya shadow mode** (off by default): `[routing] laya_shadow = true` logs Laya's predicted start model
+  beside every routed `run --events` and chat request, with no prompt or response text and no change to the
+  served route. `nectra shadow replay` (a dry run unless `--execute`) replays logged disagreements, and
+  `eval/shadow/shadow_report.py` applies the predeclared decision rule. See
+  [docs/routing.md](docs/routing.md#laya-shadow-mode).
 - **Default route is haiku.** `[routing] default_model = "haiku"`: a plain request goes there; `/model`, `--model`,
   `--mode`, demanding wording and retries after a failure (and `--escalate-from`) behave as before. The measured
   table is now opt-in (`routing.use_table = true`) and Laya is opt-in (`classifier.backend = "laya"`, which also turns
