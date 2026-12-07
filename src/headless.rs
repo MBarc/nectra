@@ -1289,6 +1289,7 @@ fn task(
                         &decision,
                         &decision_id,
                         &classification,
+                        &steer,
                     ))
                 }
                 (None, None) => {}
@@ -1492,6 +1493,7 @@ fn task(
         })
         .collect();
     let code = exit_code(class);
+    let duration_ms = started.elapsed().as_millis() as u64;
     emit(
         "result",
         json!({
@@ -1511,7 +1513,7 @@ fn task(
             "decision_outcomes": outcomes,
             "route": last,
             "warnings": warnings,
-            "duration_ms": started.elapsed().as_millis() as u64,
+            "duration_ms": duration_ms,
             "exit_code": code,
         }),
     )?;
@@ -1522,6 +1524,8 @@ fn task(
         r.usage_complete = Some(complete);
         r.cost_usd = priced.then_some(cost);
         r.provider_cost_usd = ledger.provider_cost;
+        // The whole task, as `duration_ms` (and a replay's) measures it.
+        r.latency_ms = r.latency_ms.map(|_| duration_ms);
         r.signals.escalate_from = args.escalate_from.clone();
         r.signals.prior_outcome = args.escalate_from.as_ref().map(|_| {
             crate::shadow::outcome_word(
@@ -1529,7 +1533,8 @@ fn task(
                     .unwrap_or(crate::decisions::Outcome::FailedTests),
             )
         });
-        s.write(Duration::from_millis(crate::laya::timeout_ms(&cfg) + 2000));
+        // Never waits: the next request (--serve) or the exit must not.
+        s.write(Duration::ZERO);
     }
     // Until the result is out, a Ctrl+C or SIGTERM cancels rather than exits.
     #[cfg(unix)]

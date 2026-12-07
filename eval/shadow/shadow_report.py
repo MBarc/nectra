@@ -8,12 +8,15 @@ or one log file; each counts as one cluster for the per-user interval. Arms, per
 
   haiku  the served request as logged (its outcome, cost, latency).
   laya   identical to the served request where Laya would have started on the same model (agree); on a
-         disagreement, the `nectra shadow replay` run of Laya's start model; absent until replayed.
+         disagreement, the `nectra log shadow-replay` run of Laya's start model; absent until replayed (a replay
+         that hit a limit or a harness error is not an outcome). Replayed disagreements stand for all of them,
+         weighted by the disagreement rate: replay every disagreement, or a random subset.
 
 Outcome-checked pass comes only from independent checks, never from either arm's escalation signal:
 --verdicts FILE, one JSON object per line {"request": "s-...", "arm": "haiku"|"laya", "pass": true|false},
-and `verified` signals in the log (a verifier's verdict on a served decision, `nectra run --prior-verified`),
-which count for the haiku arm. A request is in the pass comparison only when both arms have a verdict.
+only. (`verified` signals in the log are counted, not used: `nectra run --prior-verified` exists only for attempts
+the caller escalated after a failure, so they would bias the haiku arm down.) On an agreement one verdict serves
+both arms; a disagreement is in the pass comparison once it is replayed and both arms have a verdict.
 
 The decision rule is fixed below and in docs/routing.md, before any data was collected. Do not change it
 after looking at results."""
@@ -55,12 +58,17 @@ def log_files(src):
     return logs, replays
 
 
+# A replay that ended this way says nothing about the model (src/shadow.rs `inconclusive`): not an outcome.
+INCONCLUSIVE = {"rate_limited", "harness_error", "cancelled", "auth", "model_unavailable", "no_model", "ladder_limit"}
+
+
 def load(sources, verdict_rows=(), all_routes=False):
-    """-> (requests: {id: row}, stats). A row: cluster, agree, kind, and per arm {pass, cost, latency}."""
-    reqs, replays, verified, stats = {}, {}, {}, collections.Counter()
+    """-> (rows: {id: row}, stats) for every request with a Laya prediction. A row: cluster, agree, replayed,
+    and per arm {pass, cost, latency} (laya None on a disagreement not replayed conclusively)."""
+    reqs, replays, stats = {}, {}, collections.Counter()
     for cluster, src in enumerate(sources):
         logs, reps = log_files(src)
-        for f in logs:
+        for f in logs + reps:
             for r in read_jsonl(f):
                 if r.get("type") == "request":
                     stats["logged"] += 1
@@ -69,34 +77,31 @@ def load(sources, verdict_rows=(), all_routes=False):
                     stats["laya_" + (r.get("laya") or {}).get("status", "missing")] += 1
                     reqs[r["id"]] = dict(r, cluster=cluster)
                 elif r.get("type") == "signal":
-                    if r.get("signal") == "verified" and r.get("verified") is not None:
-                        verified[r["decision"]] = bool(r["verified"])
-                    else:
-                        stats["signal_" + str(r.get("signal"))] += 1
+                    stats["signal_" + str(r.get("signal"))] += 1
                 elif r.get("type") == "replay":
-                    replays[r["request"]] = r
-        for f in reps:
-            for r in read_jsonl(f):
-                if r.get("type") == "replay":
-                    replays[r["request"]] = r   # the latest replay of a request wins
+                    if r.get("error_class") in INCONCLUSIVE:
+                        stats["replay_inconclusive"] += 1
+                    else:
+                        replays[r["request"]] = r   # the latest conclusive replay of a request wins
     given = collections.defaultdict(dict)
     for v in verdict_rows:
         given[v["request"]][v["arm"]] = bool(v["pass"])
     rows = {}
     for i, r in reqs.items():
-        haiku = dict(cost=r.get("cost_usd"), latency=r.get("latency_ms"),
-                     pass_=given[i].get("haiku", next((verified[d] for d in reversed(r.get("decisions", []))
-                                                       if d in verified), None)))
-        if r.get("agree") is True:
-            laya = dict(haiku, pass_=given[i].get("laya", haiku["pass_"]))
-        elif r.get("agree") is False and i in replays:
+        if r.get("agree") is None:
+            stats["no_prediction"] += 1
+            continue
+        haiku = dict(cost=r.get("cost_usd"), latency=r.get("latency_ms"), pass_=given[i].get("haiku"))
+        if r["agree"]:
+            laya = haiku   # one request, one outcome: the same model served it
+        elif i in replays:
             rp = replays[i]
             laya = dict(cost=rp.get("cost_usd"), latency=rp.get("latency_ms"), pass_=given[i].get("laya"))
         else:
             laya = None
-        rows[i] = dict(cluster=r["cluster"], agree=r.get("agree"), kind=r.get("served", {}).get("task_kind"),
+        rows[i] = dict(cluster=r["cluster"], agree=r["agree"],
                        failed_turns=(r.get("signals") or {}).get("failed_turns", 0),
-                       haiku=haiku, laya=laya, replayed=r.get("agree") is False and i in replays)
+                       haiku=haiku, laya=laya, replayed=laya is not None and not r["agree"])
     return rows, stats
 
 
@@ -110,12 +115,13 @@ def wilson(k, n, z=1.96):
     return (max(0.0, c - h), min(1.0, c + h))
 
 
-def bootstrap(stat, ids, cluster_of, cluster, seed=SEED, boot=BOOT):
+def bootstrap(stat, ids, cluster_of, cluster, seed=SEED, boot=None):
     """95% percentile interval of stat over resamples of ids (or of whole clusters)."""
     groups = collections.defaultdict(list)
     for i in ids:
         groups[cluster_of[i] if cluster else i].append(i)
     units = list(groups.values())
+    boot = boot or BOOT
     rng = random.Random(seed)
     out = []
     for _ in range(boot):
@@ -129,56 +135,93 @@ def bootstrap(stat, ids, cluster_of, cluster, seed=SEED, boot=BOOT):
     return (out[int(.025 * len(out))], out[max(0, int(.975 * len(out)) - 1)])
 
 
+def weighted_median(pairs):
+    """pairs: (value, weight). The smallest value at or past half the total weight."""
+    pairs = sorted(pairs)
+    total, run = sum(w for _, w in pairs), 0.0
+    for v, w in pairs:
+        run += w
+        if run >= total / 2:
+            return v
+    return None
+
+
 def summarize(rows, stats=None):
+    """Paired arms, weighted so that unreplayed disagreements do not dilute the difference: the Laya arm is the
+    served request on agreements and, on disagreements, the replayed ones stand for all of them (each weighs
+    disagreements / replayed). That assumes the replayed disagreements are all of them or a random subset."""
     cluster_of = {i: r["cluster"] for i, r in rows.items()}
     clusters = len(set(cluster_of.values()))
-    predicted = [i for i, r in rows.items() if r["agree"] is not None]
-    agree = sum(rows[i]["agree"] for i in predicted)
-    out = dict(requests=len(rows), clusters=clusters, predicted=len(predicted), agree=agree,
-               agreement=agree / len(predicted) if predicted else None, agreement_ci=wilson(agree, len(predicted)),
-               disagreements=len(predicted) - agree,
-               replayed=sum(r["replayed"] for r in rows.values()),
-               failed_turn_requests=sum(1 for r in rows.values() if r["failed_turns"]),
-               stats=dict(stats or {}))
+    ids = sorted(rows)
+    agree = sum(rows[i]["agree"] for i in ids)
+    dis = [i for i in ids if not rows[i]["agree"]]
+    out = dict(requests=len(ids), clusters=clusters, agree=agree,
+               agreement=agree / len(ids) if ids else None, agreement_ci=wilson(agree, len(ids)),
+               disagreements=len(dis), replayed=sum(rows[i]["replayed"] for i in dis),
+               failed_turn_requests=sum(1 for i in ids if rows[i]["failed_turns"]), stats=dict(stats or {}))
 
-    def paired(field):
-        return sorted(i for i, r in rows.items()
-                      if r["laya"] is not None and r["haiku"][field] is not None and r["laya"][field] is not None)
+    def has(i, arm, field):
+        a = rows[i][arm]
+        return a is not None and a[field] is not None
 
-    # Outcome-checked pass, paired on tasks.
-    ids = paired("pass_")
-    dp = lambda s: sum(rows[i]["laya"]["pass_"] - rows[i]["haiku"]["pass_"] for i in s) / len(s)
-    out["pass"] = dict(n=len(ids), disagreements=sum(rows[i]["agree"] is False for i in ids))
-    if ids:
+    def both(i, field):
+        return has(i, "haiku", field) and has(i, "laya", field)
+
+    def pass_diff(s):
+        """P(disagree) x mean paired difference on checked, replayed disagreements."""
+        d = [i for i in s if not rows[i]["agree"]]
+        checked = [i for i in d if both(i, "pass_")]
+        if not s or not checked:
+            return None if d else 0.0
+        return len(d) / len(s) * sum(rows[i]["laya"]["pass_"] - rows[i]["haiku"]["pass_"] for i in checked) / len(checked)
+
+    def arm_cost(s):
+        a = [i for i in s if rows[i]["agree"] and has(i, "haiku", "cost")]
+        d = [i for i in s if not rows[i]["agree"]]
+        dr = [i for i in d if both(i, "cost")]
+        h = [i for i in s if has(i, "haiku", "cost")]
+        if not h or (d and not dr) or not (a or dr):
+            return None
+        n = len(a) + len(d)
+        laya = (sum(rows[i]["haiku"]["cost"] for i in a)
+                + (len(d) / len(dr) * sum(rows[i]["laya"]["cost"] for i in dr) if dr else 0)) / n
+        return sum(rows[i]["haiku"]["cost"] for i in h) / len(h), laya
+
+    def arm_p50(s):
+        a = [i for i in s if rows[i]["agree"] and has(i, "haiku", "latency")]
+        d = [i for i in s if not rows[i]["agree"]]
+        dr = [i for i in d if both(i, "latency")]
+        h = [rows[i]["haiku"]["latency"] for i in s if has(i, "haiku", "latency")]
+        if not h or (d and not dr) or not (a or dr):
+            return None
+        w = len(d) / len(dr) if dr else 0
+        laya = weighted_median([(rows[i]["haiku"]["latency"], 1.0) for i in a]
+                               + [(rows[i]["laya"]["latency"], w) for i in dr])
+        return statistics.median(h), laya
+
+    def reduction(arms):
+        def stat(s):
+            v = arms(s)
+            return None if v is None or not v[0] else 1 - v[1] / v[0]
+        return stat
+
+    checked = [i for i in ids if both(i, "pass_")]
+    out["pass"] = dict(n=len(checked), disagreements=sum(not rows[i]["agree"] for i in checked))
+    if checked:
         out["pass"].update(
-            haiku=sum(rows[i]["haiku"]["pass_"] for i in ids) / len(ids),
-            laya=sum(rows[i]["laya"]["pass_"] for i in ids) / len(ids),
-            diff=dp(ids), ci_task=bootstrap(dp, ids, cluster_of, False),
-            ci_user=bootstrap(dp, ids, cluster_of, True) if clusters > 1 else (None, None))
-
-    # Cost: mean $/task, relative reduction 1 - laya/haiku.
-    ids = paired("cost")
-
-    def cost_red(s):
-        h = sum(rows[i]["haiku"]["cost"] for i in s)
-        return None if h <= 0 else 1 - sum(rows[i]["laya"]["cost"] for i in s) / h
-    out["cost"] = dict(n=len(ids))
-    if ids:
-        out["cost"].update(haiku=sum(rows[i]["haiku"]["cost"] for i in ids) / len(ids),
-                           laya=sum(rows[i]["laya"]["cost"] for i in ids) / len(ids),
-                           reduction=cost_red(ids), ci_task=bootstrap(cost_red, ids, cluster_of, False))
-
-    # Latency: p50, relative reduction.
-    ids = paired("latency")
-
-    def lat_red(s):
-        h = statistics.median(rows[i]["haiku"]["latency"] for i in s)
-        return None if h <= 0 else 1 - statistics.median(rows[i]["laya"]["latency"] for i in s) / h
-    out["latency"] = dict(n=len(ids))
-    if ids:
-        out["latency"].update(haiku_p50=statistics.median(rows[i]["haiku"]["latency"] for i in ids),
-                              laya_p50=statistics.median(rows[i]["laya"]["latency"] for i in ids),
-                              reduction=lat_red(ids), ci_task=bootstrap(lat_red, ids, cluster_of, False))
+            haiku=sum(rows[i]["haiku"]["pass_"] for i in checked) / len(checked),
+            diff=pass_diff(ids), ci_task=bootstrap(pass_diff, ids, cluster_of, False),
+            ci_user=bootstrap(pass_diff, ids, cluster_of, True) if clusters > 1 else (None, None))
+        if out["pass"]["diff"] is not None:
+            out["pass"]["laya"] = out["pass"]["haiku"] + out["pass"]["diff"]
+    for name, arms, keys in (("cost", arm_cost, ("haiku", "laya")), ("latency", arm_p50, ("haiku_p50", "laya_p50"))):
+        v = arms(ids)
+        field = "cost" if name == "cost" else "latency"
+        out[name] = dict(n=sum(has(i, "haiku", field) for i in ids),
+                         replayed=sum(both(i, field) for i in dis))
+        if v is not None:
+            out[name].update({keys[0]: v[0], keys[1]: v[1]}, reduction=reduction(arms)(ids),
+                             ci_task=bootstrap(reduction(arms), ids, cluster_of, False))
     out["decision"], out["why"] = decide(out)
     return out
 
@@ -212,18 +255,19 @@ def markdown(s):
     lines = [
         "# Laya shadow evaluation",
         "",
-        f"Requests: {s['requests']} from {s['clusters']} user log(s); Laya predicted a start model on {s['predicted']}.",
-        f"Agreement with the served start model: {s['agree']}/{s['predicted']}"
+        f"Requests with a Laya start model: {s['requests']} from {s['clusters']} user log(s) "
+        f"({s['stats'].get('no_prediction', 0)} more had none).",
+        f"Agreement with the served start model: {s['agree']}/{s['requests']}"
         + (f" = {a:.1%} (95% CI {s['agreement_ci'][0]:.1%}-{s['agreement_ci'][1]:.1%})" if a is not None else ""),
-        f"Disagreements: {s['disagreements']}, replayed: {s['replayed']}. Requests with a failed turn: {s['failed_turn_requests']}.",
+        f"Disagreements: {s['disagreements']}, replayed conclusively: {s['replayed']} (they stand for all of them). Requests with a failed turn: {s['failed_turn_requests']}.",
         "",
         "| Paired measure | n | haiku | Laya | Laya - haiku | 95% CI (tasks) | 95% CI (users) |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     p, c, l = s["pass"], s["cost"], s["latency"]
-    lines.append(f"| Outcome-checked pass | {p['n']} | {p.get('haiku', 0):.1%} | {p.get('laya', 0):.1%} | "
-                 f"{p.get('diff', 0):+.3f} | {fmt_ci(p.get('ci_task'))} | {fmt_ci(p.get('ci_user'))} |"
-                 if p["n"] else "| Outcome-checked pass | 0 | | | | | |")
+    lines.append(f"| Outcome-checked pass | {p['n']} | {p['haiku']:.1%} | {p['laya']:.1%} | "
+                 f"{p['diff']:+.3f} | {fmt_ci(p.get('ci_task'))} | {fmt_ci(p.get('ci_user'))} |"
+                 if p.get("laya") is not None else f"| Outcome-checked pass | {p['n']} | | | | | |")
     lines.append(f"| $/task (reduction) | {c['n']} | {c['haiku']:.4f} | {c['laya']:.4f} | "
                  f"{c['reduction']:+.1%} | {fmt_ci(c['ci_task'], True)} | |"
                  if c["n"] and c.get("reduction") is not None else f"| $/task | {c['n']} | | | | | |")

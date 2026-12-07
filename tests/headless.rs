@@ -768,7 +768,7 @@ fn shadow_replay() {
     fs::write(root.join("prompts.jsonl"), "\"fix the typo\"\n").unwrap();
     let replay = |extra: &[&str]| {
         env.command()
-            .args(["shadow", "replay", "--dir"])
+            .args(["log", "shadow-replay", "--dir"])
             .arg(&dir)
             .arg("--prompts")
             .arg(root.join("prompts.jsonl"))
@@ -823,7 +823,7 @@ fn shadow_replay() {
     // --execute without prompts is refused.
     let out = env
         .command()
-        .args(["shadow", "replay", "--execute", "--dir"])
+        .args(["log", "shadow-replay", "--execute", "--dir"])
         .arg(&dir)
         .output()
         .unwrap();

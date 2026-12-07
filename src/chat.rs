@@ -1046,6 +1046,7 @@ pub fn run_loop(
                         &decision,
                         &decision_id,
                         &classification,
+                        &steer,
                     ));
                 }
             } else if let Some(s) = shadow.as_mut() {
@@ -1281,9 +1282,7 @@ pub fn run_loop(
         }
     }
     if let Some(s) = shadow.take() {
-        s.write(std::time::Duration::from_millis(crate::laya::timeout_ms(
-            cfg,
-        )));
+        s.write(std::time::Duration::ZERO);
     }
     writeln!(output, "Session saved: {}", session.path.display())?;
     Ok(())

@@ -212,11 +212,6 @@ pub enum Commands {
         #[arg(long, default_value = crate::usage::BASELINE)]
         baseline: String,
     },
-    /// The Laya shadow evaluation (`[routing] laya_shadow`, docs/routing.md).
-    Shadow {
-        #[command(subcommand)]
-        command: ShadowCommands,
-    },
     /// Read Nectra's own logs.
     Log {
         #[command(subcommand)]
@@ -284,14 +279,16 @@ pub enum LayaCommands {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-pub enum ShadowCommands {
+pub enum LogCommands {
     /// Re-run logged disagreements on Laya's start model, so both routes have an
     /// outcome on the same task. Lists the plan and runs nothing unless
-    /// --execute is given; never runs on its own.
-    Replay {
+    /// --execute is given; never runs on its own (`[routing] laya_shadow`,
+    /// docs/routing.md).
+    ShadowReplay {
         /// Run the plan: one `nectra run --events jsonl --no-session --model
         /// <Laya's model>` per disagreement, in this directory, recorded in
-        /// the replay log. This calls real providers and costs money.
+        /// the replay log. This calls real providers, costs money, and the
+        /// agents may change files here.
         #[arg(long)]
         execute: bool,
         /// Your own copy of the prompts (the log holds only their hashes): one
@@ -308,10 +305,6 @@ pub enum ShadowCommands {
         #[arg(long)]
         limit: Option<usize>,
     },
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum LogCommands {
     /// Every routing decision in your chats and what became of it (schema in docs/routing.md).
     Decisions {
         /// One JSON object per line instead of a table.

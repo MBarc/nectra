@@ -134,9 +134,9 @@ fn app() -> Result<i32> {
         nectra::setup::manage(cli.config.as_deref(), command)?;
         return Ok(0);
     }
-    if let Some(Commands::Shadow {
+    if let Some(Commands::Log {
         command:
-            nectra::cli::ShadowCommands::Replay {
+            nectra::cli::LogCommands::ShadowReplay {
                 execute,
                 prompts,
                 dir,

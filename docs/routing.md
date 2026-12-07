@@ -208,14 +208,18 @@ laya_shadow = true      # off by default
 
 - **What it does.** For every request the router routes (`nectra run --events jsonl`, `--serve` included, and
   chat), Laya classifies the prompt (kind, tier, difficulty, confidence, role). The router then picks the model
-  Laya's route would start on, from the same models and with the same mode and provider as the served route. A
+  Laya's route would start on, from the same models and with the same mode, provider and escalation steer
+  (`--escalate-from`, a retry after a failed turn) as the served route, so one signal applies to both arms. A
   pinned model (`--model`, `/model`, a sticky follow-up, a resumed run) is not a routed request and is not shadowed.
   `/again` is logged as a signal on the request it repeats, not as a new request.
 - **What it never does.** It never changes the served route: nothing the router reads depends on the flag. The
   prediction runs on its own thread while the served request is dispatched. The record is written after the
-  answer is out: in `run` after the `result` event, in chat when the next message starts or the chat ends. If Laya
-  has no answer by then, the record says `not_ready` instead of waiting. With the flag off nothing runs and nothing
+  answer is out, without waiting for anything: in `run` after the `result` event, in chat when the next message
+  starts or the chat ends. If Laya has not answered by then, the record says `not_ready`. With the flag off nothing runs and nothing
   is written, and `nectra config --print` does not show the key.
+- **What it costs.** Laya loads as it does when opted in. On Linux and macOS with 4 GiB or more, the first
+  shadowed request starts the shared `nectra laya serve` (see `nectra laya status|stop`). Otherwise each process
+  loads the model itself (about 750 MB), and until it has loaded, records say `not_ready`.
 - **Without Laya.** If the model is not installed (`nectra classifier laya` downloads it), the flag does nothing
   and says so once on stderr. It also does nothing when `classifier.backend = "laya"` already serves.
 - **Not covered.** Plain `nectra run` without `--events`, `nectra route` and debates.
@@ -247,23 +251,29 @@ User steering after a request arrives later as `{"type": "signal", "decision", "
 **Replaying disagreements.** This step is offline and explicit, and never runs automatically:
 
 ```sh
-nectra shadow replay                                     # the plan: disagreements not yet replayed (no text)
-nectra shadow replay --prompts mine.jsonl --execute      # run them
+nectra log shadow-replay                                 # the plan: disagreements not yet replayed (no text)
+nectra log shadow-replay --prompts mine.jsonl --execute  # run them
 ```
 
 The plan lists default-route requests where Laya would have started on a different model (`--all` adds the
 rest, `--limit N` caps it). `--execute` runs each one as `nectra run --events jsonl --no-session --model <Laya's
-model> --mode <logged mode>` in the current directory. This calls real providers and costs money. The shadow log
+model> --mode <logged mode>` in the current directory. This calls real providers, costs money, and the agents
+work with tools there, so run it in a scratch checkout of the project. The shadow log
 has no text, so the prompts come from a file you keep yourself: one per line, a JSON string or `{"prompt": "..."}`,
 matched by hash. Each run is appended to `laya-shadow-replay.jsonl` (`type: "replay"`: `request`, `model`,
 `outcome`, `error_class`, `latency_ms`, `usage`, `cost_usd`, `exit_code`; no text). A request is replayed once.
+A replay stopped by a limit, a sign-in, a missing CLI or a cancel is not an outcome; it is planned again.
+Replay every disagreement, or a random subset: the report lets the replayed ones stand for all of them.
 
 **The report**, `python3 eval/shadow/shadow_report.py --log DIR [--log DIR ...] [--verdicts FILE] [--json]`,
 pairs the two arms per request. Each `--log` is one user's shadow directory, which is one cluster for the per-user
-interval. On an agreement the Laya arm is the served request itself. On a disagreement it is the replay. Pass
-counts only from independent outcome checks that neither arm's escalation signal sees:
-`--verdicts` (`{"request", "arm": "haiku"|"laya", "pass"}` per line) and logged `verified` signals for the served
-arm. The report gives the agreement rate (Wilson interval), the paired pass difference with task and per-user
+interval. On an agreement the Laya arm is the served request itself, with one outcome for both arms. On a
+disagreement it is the replay. The difference in pass rate is (share of disagreements) x (mean paired difference on
+the checked, replayed disagreements). Mean $/task and p50 latency are computed the same way, with each replayed
+disagreement weighted by disagreements / replayed. Latency is the whole task in both arms (`duration_ms`). Pass
+counts only from independent outcome checks that neither arm's escalation signal sees: `--verdicts`
+(`{"request", "arm": "haiku"|"laya", "pass"}` per line). Logged `verified` signals are counted but not used,
+because `--prior-verified` exists only for attempts that were escalated after a failure. The report gives the agreement rate (Wilson interval), the paired pass difference with task and per-user
 bootstrap intervals, the reduction in mean $/task and in p50 latency with task intervals, and the verdict.
 
 ### Decision rule
@@ -272,17 +282,19 @@ Declared 2026-12-07, before any shadow data existed; `eval/shadow/shadow_report.
 the numbers. Laya is **promoted** (behind a per-user flag) only if both hold:
 
 1. **Non-inferior on outcome-checked pass:** the lower bound of the 95% paired task-level bootstrap interval for
-   (Laya arm pass rate - haiku arm pass rate) is at least -2 percentage points, and
+   (Laya arm pass rate - haiku arm pass rate), weighted as above, is at least -2 percentage points, and
 2. **A real benefit:** the Laya arm's mean $/task is at least 25% lower than haiku's, or its p50 end-to-end
    latency is at least 25% lower (point estimates over the paired requests).
 
-The verdict is only computed with at least 100 requests that have a verdict on both arms, at least 20 of them
-replayed disagreements. Below that it is INSUFFICIENT. Otherwise Laya stays **parked**. The per-user interval is
+The verdict is only computed with at least 100 requests that have a verdict on both arms (an agreement needs
+one), at least 20 of them replayed disagreements. Below that it is INSUFFICIENT. Otherwise Laya stays **parked**. The per-user interval is
 reported beside the task interval, but the rule uses the task interval.
 
 Limits of this design, stated before the data: an agreement counts as one shared outcome, with no second run, so
 run-to-run noise is not measured. The replay runs later, pinned to one model with no fallback, and without the
-chat's earlier turns. Chat records have no token or cost figures. The shadow only sees traffic routed through Nectra.
+chat's earlier turns. Chat records have no token or cost figures. In `run`, a cancel or a cost-guard stop counts as a
+failed turn. Two processes rotating the log at the same moment can drop a rotated file. The shadow only sees
+traffic routed through Nectra.
 
 ## Task x tier table
 

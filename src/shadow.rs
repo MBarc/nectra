@@ -10,7 +10,7 @@
 //! Three record types share one schema version, each one JSON object a line:
 //! `request` (both predictions and what the served request did), `signal`
 //! (a later user steer or verifier verdict on one of its decisions) and
-//! `replay` (`nectra shadow replay` running Laya's start model on a logged
+//! `replay` (`nectra log shadow-replay` running Laya's start model on a logged
 //! disagreement, offline and only when asked).
 
 use crate::{
@@ -168,7 +168,7 @@ pub struct Signal {
     pub verified: Option<bool>,
 }
 
-/// One run of Laya's start model on a logged disagreement (`nectra shadow replay`).
+/// One run of Laya's start model on a logged disagreement (`nectra log shadow-replay`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Replay {
     pub schema_version: u32,
@@ -255,12 +255,14 @@ impl Shadow {
         decision: &Decision,
         decision_id: &str,
         classification: &Classification,
+        steer: &crate::table::Steer,
     ) -> Self {
-        let (prompt_owned, previous, cfg_owned, registry) = (
+        let (prompt_owned, previous, cfg_owned, registry, steer) = (
             prompt.to_string(),
             previous.map(str::to_string),
             cfg.clone(),
             available.clone(),
+            steer.clone(),
         );
         Self::start_with(
             source,
@@ -277,6 +279,7 @@ impl Shadow {
                     &registry,
                     mode,
                     provider,
+                    &steer,
                 )
             },
         )
@@ -419,7 +422,8 @@ fn new_id(prompt_hash: &str) -> String {
 }
 
 /// What Laya's route would start on: Laya classifies (as `classifier.backend
-/// = "laya"` would), then the router picks among the same models.
+/// = "laya"` would), then the router picks among the same models, under the
+/// same escalation steer as the served route (one signal for both arms).
 fn predict(
     prompt: &str,
     previous: Option<&str>,
@@ -427,6 +431,7 @@ fn predict(
     registry: &Registry,
     mode: Mode,
     provider: Option<ProviderArg>,
+    steer: &crate::table::Steer,
 ) -> Prediction {
     let mut cfg = cfg.clone();
     cfg.inner.classifier.backend = ClassifierBackend::Laya;
@@ -445,8 +450,10 @@ fn predict(
         role: c.role.clone(),
         ..Default::default()
     };
-    match crate::router::route_with(c, prompt, &cfg, registry, mode, provider, None) {
-        Ok(d) => {
+    match crate::router::route_summarized_steered(
+        c, prompt, &cfg, registry, mode, provider, None, steer,
+    ) {
+        Ok((d, _)) => {
             p.model = Some(d.model);
             p.provider = Some(d.provider);
         }
@@ -586,9 +593,26 @@ pub fn read_prompts(text: &str) -> Result<HashMap<String, String>> {
 pub fn replayed(text: &str) -> HashSet<String> {
     text.lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v["type"] == "replay")
+        .filter(|v| v["type"] == "replay" && !inconclusive(v["error_class"].as_str()))
         .filter_map(|v| v["request"].as_str().map(str::to_string))
         .collect()
+}
+
+/// A replay that ended for a reason that says nothing about the model (a
+/// limit, a missing CLI, a cancel): it is not an outcome and may run again.
+pub fn inconclusive(error_class: Option<&str>) -> bool {
+    matches!(
+        error_class,
+        Some(
+            "rate_limited"
+                | "harness_error"
+                | "cancelled"
+                | "auth"
+                | "model_unavailable"
+                | "no_model"
+                | "ladder_limit"
+        )
+    )
 }
 
 /// Reads `run --events jsonl` output into a replay record.
@@ -632,7 +656,7 @@ pub fn replay_record(
     r
 }
 
-/// `nectra shadow replay`.
+/// `nectra log shadow-replay`.
 #[derive(Debug, Clone, Default)]
 pub struct ReplayOptions {
     pub execute: bool,
@@ -647,7 +671,8 @@ pub struct ReplayOptions {
 fn read_all(dir: &Path, name: &str) -> Result<String> {
     let mut text = String::new();
     for f in log_files(dir, name) {
-        text.push_str(&fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?);
+        let bytes = fs::read(&f).with_context(|| format!("reading {}", f.display()))?;
+        text.push_str(&String::from_utf8_lossy(&bytes));
         text.push('\n');
     }
     Ok(text)
@@ -673,7 +698,11 @@ pub fn replay_command(o: &ReplayOptions) -> Result<i32> {
         None => HashMap::new(),
     };
     let mut planned = plan(&requests, &prompts, &done, o.all);
-    planned.truncate(o.limit.unwrap_or(usize::MAX));
+    if let Some(limit) = o.limit {
+        // The limit counts runnable requests: those with a prompt come first.
+        planned.sort_by_key(|p| !p.prompt_found);
+        planned.truncate(limit);
+    }
     let runnable = planned.iter().filter(|p| p.prompt_found).count();
     eprintln!(
         "{} requests logged, {} disagreements to replay ({} already replayed), {} with a prompt{}",
