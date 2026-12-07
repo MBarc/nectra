@@ -14,8 +14,12 @@ fn main() {
         fake(Path::new(&log));
         return;
     }
-    let scenarios: [(&str, fn()); 26] = [
+    let scenarios: [(&str, fn()); 27] = [
         ("routed run, then --resume", run_then_resume),
+        (
+            "[routing] laya_shadow logs beside the served route",
+            laya_shadow,
+        ),
         ("cost guard", cost_guard),
         ("deadline", deadline),
         ("deadline while stdin stays open", deadline_covers_stdin),
@@ -651,6 +655,86 @@ fn escalation() {
             .contains("top of"),
         "{events:?}"
     );
+}
+
+/// `[routing] laya_shadow`: one hashed record per routed request, written
+/// after the result; nothing at all while the flag is off.
+fn laya_shadow() {
+    let env = Env::new();
+    let root = env.dir.path();
+    let config = fs::read_to_string(root.join("config.toml")).unwrap();
+    // A model directory that passes the "installed" check but cannot load:
+    // Laya answers nothing, which the record says, and no ONNX Runtime runs.
+    fs::create_dir(root.join("laya")).unwrap();
+    fs::write(root.join("laya/model.onnx"), "not a model").unwrap();
+    let laya_dir = toml::Value::String(root.join("laya").to_string_lossy().into());
+    let data = root.join("data");
+    let data_env = data.to_str().unwrap();
+    let env_vars = [("XDG_DATA_HOME", data_env), ("NECTRA_LAYA_SERVICE", "off")];
+    let log = data.join("nectra/shadow/laya-shadow.jsonl");
+    let secret = "fix the typo in SHADOWSECRET42";
+
+    // Off (the default): no log, no notice, the same served route.
+    let (out, events) = env.run_with(&[secret], &env_vars);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!data.join("nectra/shadow").exists());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("laya_shadow"));
+    let served_off = events[0]["model"].clone();
+
+    fs::write(
+        root.join("config.toml"),
+        format!("{config}[routing]\nlaya_shadow = true\n[classifier]\nmodel_dir = {laya_dir}\n"),
+    )
+    .unwrap();
+    let (out, events) = env.run_with(&[secret], &env_vars);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        events[0]["model"], served_off,
+        "the served route never changes"
+    );
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(!text.contains("SHADOWSECRET42"), "{text}");
+    assert!(!text.contains("all done"), "no response text: {text}");
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let r = &lines[0];
+    assert_eq!(r["type"], "request");
+    assert_eq!(r["source"], "run");
+    assert_eq!(r["decisions"][0], events[0]["decision"]["id"]);
+    assert_eq!(r["prompt_hash"], events[0]["decision"]["prompt_hash"]);
+    assert_eq!(r["served"]["model"], "haiku");
+    assert_eq!(r["served"]["default_route"], true);
+    assert_eq!(r["laya"]["status"], "unavailable", "{r}");
+    assert_eq!(r["agree"], Value::Null);
+    assert_eq!(r["outcome"], "completed");
+    assert_eq!(r["attempts"], 1);
+    assert_eq!(r["retries"], 0);
+    assert_eq!(r["usage"]["input"], result(&events)["usage"]["input"]);
+    assert!(r["latency_ms"].is_u64());
+
+    // A pinned model is not a routed request: nothing more is logged.
+    env.run_with(&["--model", "haiku", secret], &env_vars);
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+    // On, but Laya is not installed: says so once and logs nothing.
+    fs::remove_file(root.join("laya/model.onnx")).unwrap();
+    fs::remove_file(&log).unwrap();
+    let (out, _) = env.run_with(&[secret], &env_vars);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.matches("Laya is not installed").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!log.exists());
 }
 
 fn no_model() {

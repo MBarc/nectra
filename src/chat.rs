@@ -290,6 +290,10 @@ pub fn run_loop(
     // A table pick that failed, was asked again, or was overruled: the next
     // message of the same task climbs the ladder from it.
     let mut escalating: Option<Escalating> = None;
+    // `[routing] laya_shadow` (src/shadow.rs): a message's shadow is logged
+    // when the next message starts or the chat ends, never during its turn.
+    let shadowing = crate::shadow::enabled(cfg);
+    let mut shadow: Option<crate::shadow::Shadow> = None;
     'messages: loop {
         queued.extend(backend.take_queued_messages());
         write!(output, "\nyou> ")?;
@@ -659,6 +663,11 @@ pub fn run_loop(
         if let Some(path) = &cooldown_state {
             cooldowns.merge(crate::limits::Cooldowns::load(path));
         }
+        if let Some(s) = shadow.take() {
+            s.write(std::time::Duration::ZERO);
+        }
+        // A new request, not /again (a steer on the last one, logged as a signal).
+        let mut shadow_first = shadowing && again.is_none();
         let mut attempted = Vec::new();
         // Taken (once) when the retry is routed; see below.
         let mut replaces = match &again {
@@ -699,6 +708,7 @@ pub fn run_loop(
         let roles =
             crate::policy::claimed_roles(&registry.models, registry.uses_declared_preferences());
         let previous_user = previous.map(|e| e.user.as_str());
+        let shadow_previous = previous_user.filter(|_| shadowing).map(str::to_string);
         let classification = if turn_model.is_some() {
             crate::jev::classify_local(&message, previous_user)
         } else {
@@ -1021,6 +1031,35 @@ pub fn run_loop(
                 &decision,
             );
             let decision_id = record.id.clone();
+            if shadow_first {
+                shadow_first = false;
+                // A pinned or sticky model is the user's choice, not a routed request.
+                if turn_model.is_none() && sticky.is_none() {
+                    shadow = Some(crate::shadow::Shadow::start(
+                        "chat",
+                        &message,
+                        shadow_previous.as_deref(),
+                        cfg,
+                        &available,
+                        turn_mode,
+                        turn_provider,
+                        &decision,
+                        &decision_id,
+                        &classification,
+                    ));
+                }
+            } else if let Some(s) = shadow.as_mut() {
+                s.attempt(&decision_id);
+            }
+            if let Some((previous, o)) = follows.as_ref().filter(|_| shadowing) {
+                use crate::decisions::Outcome;
+                if matches!(
+                    o,
+                    Outcome::UserAgain | Outcome::UserSwitchModel | Outcome::Override
+                ) {
+                    crate::shadow::signal(cfg, previous, &crate::shadow::outcome_word(*o), None);
+                }
+            }
             let route = crate::session::Route {
                 why: why.clone(),
                 handoff: note.is_some(),
@@ -1059,6 +1098,9 @@ pub fn run_loop(
                 };
                 if let Some(outcome) = failed {
                     session.outcome(&decision_id, outcome, None)?;
+                    if let Some(s) = shadow.as_mut() {
+                        s.outcome(outcome, &decision.model);
+                    }
                     fallback_from = Some((decision_id.clone(), outcome));
                     // A tool error that is not a limit steps the task up its ladder.
                     // Access, login and cooldown problems say nothing about the
@@ -1094,6 +1136,9 @@ pub fn run_loop(
                     successful_models.insert(decision.model.clone());
                     session.complete_in(&reply, turn_session.id.as_deref())?;
                     session.outcome(&decision_id, crate::decisions::Outcome::Completed, None)?;
+                    if let Some(s) = shadow.as_mut() {
+                        s.outcome(crate::decisions::Outcome::Completed, &decision.model);
+                    }
                     // An answer ends a failure's escalation; /again can still climb on.
                     escalating = (steer.escalations > 0).then(|| Escalating {
                         kind: task_kind.clone(),
@@ -1234,6 +1279,11 @@ pub fn run_loop(
             }
             break;
         }
+    }
+    if let Some(s) = shadow.take() {
+        s.write(std::time::Duration::from_millis(crate::laya::timeout_ms(
+            cfg,
+        )));
     }
     writeln!(output, "Session saved: {}", session.path.display())?;
     Ok(())

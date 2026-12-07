@@ -20,6 +20,7 @@ pub mod policy;
 pub mod redact;
 pub mod router;
 pub mod session;
+pub mod shadow;
 pub mod setup;
 pub mod skills;
 pub mod table;

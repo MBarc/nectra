@@ -39,6 +39,10 @@ pub struct Decision {
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
+/// Whether a decision's reason says the default route (`routing.default_model`) chose it.
+pub(crate) fn is_default_route(reason: &str) -> bool {
+    reason.contains("(routing.default_model;")
+}
 pub fn route(
     prompt: &str,
     cfg: &Config,

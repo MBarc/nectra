@@ -158,7 +158,7 @@ struct RegistryFile {
     #[serde(default)]
     table: Vec<crate::table::TableEntry>,
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Registry {
     pub models: Vec<ModelProfile>,
     pub table: Vec<crate::table::TableEntry>,

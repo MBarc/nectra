@@ -1022,6 +1022,9 @@ fn task(
     let mut warnings: Vec<String> = vec![];
     let mut session_id = None;
     let mut last: Option<Decision> = None;
+    // `[routing] laya_shadow`: Laya's prediction beside this request (src/shadow.rs).
+    let shadowing = crate::shadow::enabled(&cfg);
+    let mut shadow: Option<crate::shadow::Shadow> = None;
     let error = |e: &anyhow::Error| redact::redact(&format!("{e:#}"));
     // Before the run starts, anything but a guard is Nectra's own failure.
     let early = |e: &anyhow::Error| match classify(e, cancel).0 {
@@ -1169,6 +1172,9 @@ fn task(
             }
             outcomes.push(o);
             failed_decision = Some((prior.clone(), why));
+            if let Some(v) = args.prior_verified {
+                crate::shadow::signal(&cfg, prior, "verified", Some(v));
+            }
         }
         let mut names = HashMap::new();
         if let Some(m) = registry
@@ -1209,6 +1215,10 @@ fn task(
                 .as_ref()
                 .map(|r| r.model.clone())
                 .or(cli.model.clone());
+            // Laya picks among the same models as the first served route.
+            let shadow_registry =
+                (shadowing && shadow.is_none() && tried.is_empty() && pinned.is_none())
+                    .then(|| available.clone());
             let route = {
                 let (prompt, cfg, pinned, steer) =
                     (prompt.clone(), cfg.clone(), pinned.clone(), steer.clone());
@@ -1265,6 +1275,30 @@ fn task(
                 }
             }
             let decision_id = record.id.clone();
+            match (&mut shadow, shadow_registry) {
+                (Some(s), _) => s.attempt(&decision_id),
+                (None, Some(available)) => {
+                    shadow = Some(crate::shadow::Shadow::start(
+                        "run",
+                        &prompt,
+                        None,
+                        &cfg,
+                        &available,
+                        cli.mode.unwrap_or(cfg.inner.routing.default_mode),
+                        cli.provider,
+                        &decision,
+                        &decision_id,
+                        &classification,
+                    ))
+                }
+                (None, None) => {}
+            }
+            let shadow_model = decision.model.clone();
+            let mut shadow_outcome = |o: crate::decisions::Outcome| {
+                if let Some(s) = shadow.as_mut() {
+                    s.outcome(o, &shadow_model);
+                }
+            };
             emit(
                 "route",
                 json!({
@@ -1283,6 +1317,7 @@ fn task(
             let remaining = match until.map(|u| u.checked_duration_since(Instant::now())) {
                 Some(None) => {
                     outcomes.push(json!({"decision": decision_id, "outcome": crate::decisions::Outcome::Deadline, "follow_up": null}));
+                    shadow_outcome(crate::decisions::Outcome::Deadline);
                     last = Some(decision);
                     return fail("deadline", executor::DeadlineExceeded.into());
                 }
@@ -1303,6 +1338,7 @@ fn task(
             {
                 attempts.push(json!({"model": decision.model, "error_class": "harness_error", "error": error(&e)}));
                 outcomes.push(json!({"decision": decision_id, "outcome": crate::decisions::Outcome::ToolError, "follow_up": null}));
+                shadow_outcome(crate::decisions::Outcome::ToolError);
                 failed_decision = Some((decision_id.clone(), crate::decisions::Outcome::ToolError));
                 last = Some(decision);
                 if pinned.is_none() {
@@ -1395,6 +1431,7 @@ fn task(
                     outcomes.push(
                         json!({"decision": decision_id, "outcome": crate::decisions::Outcome::Completed, "follow_up": null}),
                     );
+                    shadow_outcome(crate::decisions::Outcome::Completed);
                     attempts.push(json!({"model": decision.model, "error_class": null}));
                     last = Some(decision);
                     return Ok(Ok(reply));
@@ -1410,6 +1447,7 @@ fn task(
                 crate::decisions::Outcome::ToolError
             };
             outcomes.push(json!({"decision": decision_id, "outcome": outcome, "follow_up": null}));
+            shadow_outcome(outcome);
             failed_decision = Some((decision_id.clone(), outcome));
             attempts
                 .push(json!({"model": decision.model, "error_class": class, "error": error(&e)}));
@@ -1477,6 +1515,22 @@ fn task(
             "exit_code": code,
         }),
     )?;
+    // After the result is out, so the served answer never waits for it.
+    if let Some(mut s) = shadow {
+        let r = &mut s.record;
+        r.usage = crate::shadow::tokens(&json!(total));
+        r.usage_complete = Some(complete);
+        r.cost_usd = priced.then_some(cost);
+        r.provider_cost_usd = ledger.provider_cost;
+        r.signals.escalate_from = args.escalate_from.clone();
+        r.signals.prior_outcome = args.escalate_from.as_ref().map(|_| {
+            crate::shadow::outcome_word(
+                args.prior_outcome
+                    .unwrap_or(crate::decisions::Outcome::FailedTests),
+            )
+        });
+        s.write(Duration::from_millis(crate::laya::timeout_ms(&cfg) + 2000));
+    }
     // Until the result is out, a Ctrl+C or SIGTERM cancels rather than exits.
     #[cfg(unix)]
     TURN.lock().unwrap_or_else(|e| e.into_inner()).take();

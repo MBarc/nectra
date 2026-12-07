@@ -58,6 +58,14 @@ pub struct RoutingConfig {
     /// Consult the measured task x tier table (`[[table]]` in models.toml).
     /// Off by default: the certified table is opus-only at the data we have.
     pub use_table: bool,
+    /// Shadow evaluation: Laya also predicts a route for every request, beside
+    /// the one served, and the pair is logged (docs/routing.md). The served
+    /// route never changes. Off by default; skipped in serialization while off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub laya_shadow: bool,
+}
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 /// What to do when the tier is a close call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -89,6 +97,7 @@ impl Default for RoutingConfig {
             max_escalations: 2,
             default_model: "haiku".into(),
             use_table: false,
+            laya_shadow: false,
         }
     }
 }
